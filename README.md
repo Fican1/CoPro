@@ -6,7 +6,6 @@ This repository contains reference implementations for **CoPro**, a constrained 
 
 - `CoPro_AnalogGym/`: CoPro for AnalogGym-style black-box analog circuit design (SPICE-in-the-loop).
 - `CoPro_ToolCalling/`: CoPro-based tool-calling training code (built on `verl`).
-- `doc/`: Paper sources (LaTeX).  
 
 ## Quick start
 
