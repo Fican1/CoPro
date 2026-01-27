@@ -1,0 +1,47 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: test opamp acdc
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+No. of Data Rows : 166
+maxval              =  4.501222e-01 at=  -4.000000e+01
+minval              =  4.499026e-01 at=  1.250000e+02
+avgval              =  4.499664e-01 from=  -4.000000e+01 to=  1.250000e+02
+ppavl               =  2.195335e-04 from=  -4.000000e+01 to=  1.250000e+02
+ivdd25              =  -8.015337e-05
+vout25              =  4.499636e-01
+
+Warning: command 'plot' is not available during batch simulation, ignored!
+    You may use Gnuplot instead.
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+Note: Starting dynamic gmin stepping
+Note: Dynamic gmin stepping completed
+
+No. of Data Rows : 101
+cmrrdc              =  -6.258188e+01
+dcgain_             =  1.284042e+02
+gain_bandwidth_product_=  7.383338e+05
+phase_margin        =  7.653707e+01
+dcpsrp              =  -6.298963e+01
+dcpsrn              =  -8.943636e+01
+
+Warning: command 'plot' is not available during batch simulation, ignored!
+    You may use Gnuplot instead.
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+Note: Starting dynamic gmin stepping
+Note: Dynamic gmin stepping completed
+
+No. of Data Rows : 1
+ASCII raw file "AMP_PFC_op"
+Note: Simulation executed from .control section 
