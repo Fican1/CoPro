@@ -1,0 +1,707 @@
+import numpy as np
+import os
+import math
+import json
+import gymnasium as gym
+from gymnasium import spaces
+
+from ckt_graphs import GraphAMPPFC
+from dev_params import DeviceParams
+from utils import ActionNormalizer, OutputParser2
+from datetime import datetime
+
+date = datetime.today().strftime('%Y-%m-%d')
+PWD = os.getcwd()
+SPICE_NETLIST_DIR = os.path.join(PWD, 'simulations')
+os.environ['CUDA_LAUNCH_BLOCKING'] = "1"
+
+CktGraph = GraphAMPPFC
+            
+class AMPPFCEnv(gym.Env, CktGraph, DeviceParams):
+
+    def __init__(self):
+        gym.Env.__init__(self)
+        CktGraph.__init__(self)
+        DeviceParams.__init__(self, self.ckt_hierarchy)
+
+        self.CktGraph = CktGraph()
+        # Ensure action bounds from graph are exposed on the env instance
+        try:
+            self.action_space_low = np.array(self.CktGraph.action_space_low, dtype=np.float64)
+            self.action_space_high = np.array(self.CktGraph.action_space_high, dtype=np.float64)
+            self.action_dim = int(len(self.action_space_low))
+            self.action_shape = (self.action_dim,)
+        except Exception:
+            # Fallbacks if graph does not define explicit bounds
+            self.action_space_low = None
+            self.action_space_high = None
+            self.action_shape = getattr(self, 'action_shape', (24,))
+
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=self.obs_shape, dtype=np.float64)
+        self.action_space = spaces.Box(low=-1, high=1, shape=self.action_shape, dtype=np.float64)
+
+        # Hard constraint: phase margin must be within [45, 90] degrees.
+        self.pm_lower = 45.0
+        self.pm_upper = 90.0
+
+    def _initialize_simulation(self):
+        self.W_M0, self.L_M0, self.M_M0, \
+            self.W_M8, self.L_M8, self.M_M8,\
+            self.W_M10, self.L_M10, self.M_M10,\
+            self.W_M11, self.L_M11, self.M_M11, \
+            self.W_M17, self.L_M17, self.M_M17,\
+            self.W_M21, self.L_M21, self.M_M21,\
+            self.W_M23, self.L_M23, self.M_M23, \
+            self.Ib,  \
+            self.M_C0, \
+            self.M_C1 = \
+        np.array([1, 1, 4,         
+                  1, 1, 4,
+                  1, 1, 4,
+                  1, 1, 16,
+                  1, 1, 4,
+                  1, 1, 4,
+                  1, 1, 8,
+                  4e-06, 
+                  10,
+                  10])
+
+        """Run the initial simulations."""
+        action = np.array([self.W_M0, self.L_M0, self.M_M0, \
+                           self.W_M8, self.L_M8, self.M_M8,\
+                           self.W_M10, self.L_M10, self.M_M10,\
+                           self.W_M11, self.L_M11, self.M_M11,\
+                           self.W_M17, self.L_M17, self.M_M17,\
+                           self.W_M21, self.L_M21, self.M_M21,\
+                           self.W_M23, self.L_M23, self.M_M23,\
+                           self.Ib,  \
+                           self.M_C0, \
+                           self.M_C1])
+        self.do_simulation(action)
+        
+    def _do_simulation(self, action: np.array):
+        W_M0, L_M0, M_M0,\
+        W_M8, L_M8, M_M8,\
+        W_M10, L_M10, M_M10,\
+        W_M11, L_M11, M_M11,\
+        W_M17, L_M17, M_M17,\
+        W_M21, L_M21, M_M21,\
+        W_M23, L_M23, M_M23, \
+        Ib, \
+        M_C0, \
+        M_C1 = action 
+        
+        M_M0 = int(M_M0)
+        M_M8 = int(M_M8)
+        M_M10 = int(M_M10)
+        M_M11 = int(M_M11)
+        M_M17 = int(M_M17)
+        M_M21 = int(M_M21)
+        M_M23 = int(M_M23)
+        M_C0 = int(M_C0)
+        M_C1 = int(M_C1)
+
+        try:
+            # open the netlist of the testbench
+            AMP_PFC_vars = open(os.path.join(SPICE_NETLIST_DIR, 'AMP_PFC_vars.spice'), 'r')
+            lines = AMP_PFC_vars.readlines()
+            lines[0] = f'.param MOSFET_0_8_W_BIASCM_PMOS={W_M0} MOSFET_0_8_L_BIASCM_PMOS={L_M0} MOSFET_0_8_M_BIASCM_PMOS={M_M0}\n'
+            lines[1] = f'.param MOSFET_8_2_W_gm1_PMOS={W_M8} MOSFET_8_2_L_gm1_PMOS={L_M8} MOSFET_8_2_M_gm1_PMOS={M_M8}\n'
+            lines[2] = f'.param MOSFET_10_1_W_gm2_PMOS={W_M10} MOSFET_10_1_L_gm2_PMOS={L_M10} MOSFET_10_1_M_gm2_PMOS={M_M10}\n'
+            lines[3] = f'.param MOSFET_11_1_W_gmf1_PMOS={W_M11} MOSFET_11_1_L_gmf1_PMOS={L_M11} MOSFET_11_1_M_gmf1_PMOS={M_M11}\n'
+            lines[4] = f'.param MOSFET_17_7_W_BIASCM_NMOS={W_M17} MOSFET_17_7_L_BIASCM_NMOS={L_M17} MOSFET_17_7_M_BIASCM_NMOS={M_M17}\n'
+            lines[5] = f'.param MOSFET_21_2_W_LOAD2_NMOS={W_M21} MOSFET_21_2_L_LOAD2_NMOS={L_M21} MOSFET_21_2_M_LOAD2_NMOS={M_M21}\n'
+            lines[6] = f'.param MOSFET_23_1_W_gm3_NMOS={W_M23} MOSFET_23_1_L_gm3_NMOS={L_M23} MOSFET_23_1_M_gm3_NMOS={M_M23}\n'
+            lines[7] = f'.param CURRENT_0_BIAS={Ib}\n'
+            lines[8] = f'.param M_C0={M_C0}\n'
+            lines[9] = f'.param M_C1={M_C1}\n'
+            
+            AMP_PFC_vars = open(os.path.join(SPICE_NETLIST_DIR, 'AMP_PFC_vars.spice'), 'w')
+            AMP_PFC_vars.writelines(lines)
+            AMP_PFC_vars.close()
+            print('*** Simulations Start! ***')
+            os.system(f'cd {SPICE_NETLIST_DIR}&& ngspice -b -o AMP_PFC_ACDC.log AMP_PFC_ACDC.cir')
+            os.system(f'cd {SPICE_NETLIST_DIR}&& ngspice -b -o AMP_PFC_Tran.log AMP_PFC_Tran.cir')
+            print('*** Simulations Done! ***')
+        except:
+            print('ERROR')
+
+    def do_simulation(self, action):
+        self._do_simulation(action)
+        self.sim_results = OutputParser2(self.CktGraph)
+        self.op_results = self.sim_results.dcop(file_name='AMP_PFC_op')
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        # Run an initial simulation to populate OP/DC results used by the observation features.
+        self._initialize_simulation()
+        observation = self._get_obs()
+        info = self._get_info()
+        return observation, info
+    
+    def close(self):
+        return None
+    
+    def step(self, action):
+        # Preserve both the normalized action sent by the agent and the real action after mapping.
+        received_action_norm = np.array(action, copy=True)
+        real_action = ActionNormalizer(
+            action_space_low=self.action_space_low, action_space_high=self.action_space_high
+        ).action(received_action_norm.copy())  # [-1, 1] -> real range
+        action = real_action
+        
+        self.W_M0, self.L_M0, self.M_M0,\
+        self.W_M8, self.L_M8, self.M_M8,\
+        self.W_M10, self.L_M10, self.M_M10,\
+        self.W_M11, self.L_M11, self.M_M11,\
+        self.W_M17, self.L_M17, self.M_M17,\
+        self.W_M21, self.L_M21, self.M_M21,\
+        self.W_M23, self.L_M23, self.M_M23, \
+        self.Ib,  \
+        self.M_C0, \
+        self.M_C1 = action        
+        
+        # Run SPICE simulations for this design.
+        self.do_simulation(action)
+        
+        # Get observation and performance metrics.
+        observation = self._get_obs()
+        info = self._get_info()
+
+        # Expose both the normalized action and the mapped real action in `info`.
+        try:
+            info = {} if info is None else info
+            info['received_action_norm'] = np.asarray(received_action_norm).tolist()
+            info['real_action'] = np.asarray(real_action).tolist()
+        except Exception:
+            pass
+
+        # CoPro uses objectives and constraint violations from `info`. The scalar return is unused.
+        reward = 0.0
+        terminated = False
+        truncated = False
+        return observation, reward, terminated, truncated, info
+        
+    def _get_obs(self):
+        # pick some .OP params from the dict:
+        try:
+            f = open(os.path.join(SPICE_NETLIST_DIR, 'AMP_PFC_op_mean_std.json'))
+            self.op_mean_std = json.load(f)
+            self.op_mean = self.op_mean_std['OP_M_mean']
+            self.op_std = self.op_mean_std['OP_M_std']
+            self.op_mean = np.array([self.op_mean['id'], self.op_mean['gm'], self.op_mean['gds'], self.op_mean['vth'], self.op_mean['vdsat'], self.op_mean['vds'], self.op_mean['vgs']])
+            self.op_std = np.array([self.op_std['id'], self.op_std['gm'], self.op_std['gds'], self.op_std['vth'], self.op_std['vdsat'], self.op_std['vds'], self.op_std['vgs']])
+        except:
+            print('You need to run <_random_op_sims> to generate mean and std for transistor .OP parameters')
+        
+        # Read OP values from the parsed simulation results.
+        self.OP_M0 = self.op_results['M0']
+        self.OP_M0_norm = (np.array([self.OP_M0['id'],
+                                self.OP_M0['gm'],
+                                self.OP_M0['gds'],
+                                self.OP_M0['vth'],
+                                self.OP_M0['vdsat'],
+                                self.OP_M0['vds'],
+                                self.OP_M0['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M1 = self.op_results['M1']
+        self.OP_M1_norm = (np.array([self.OP_M1['id'],
+                                self.OP_M1['gm'],
+                                self.OP_M1['gds'],
+                                self.OP_M1['vth'],
+                                self.OP_M1['vdsat'],
+                                self.OP_M1['vds'],
+                                self.OP_M1['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M2 = self.op_results['M2']
+        self.OP_M2_norm = (np.array([self.OP_M2['id'],
+                                self.OP_M2['gm'],
+                                self.OP_M2['gds'],
+                                self.OP_M2['vth'],
+                                self.OP_M2['vdsat'],
+                                self.OP_M2['vds'],
+                                self.OP_M2['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M3 = self.op_results['M3']
+        self.OP_M3_norm = (np.abs([self.OP_M3['id'],
+                                self.OP_M3['gm'],
+                                self.OP_M3['gds'],
+                                self.OP_M3['vth'],
+                                self.OP_M3['vdsat'],
+                                self.OP_M3['vds'],
+                                self.OP_M3['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M4 = self.op_results['M4']
+        self.OP_M4_norm = (np.abs([self.OP_M4['id'],
+                                self.OP_M4['gm'],
+                                self.OP_M4['gds'],
+                                self.OP_M4['vth'],
+                                self.OP_M4['vdsat'],
+                                self.OP_M4['vds'],
+                                self.OP_M4['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M5 = self.op_results['M5']
+        self.OP_M5_norm = (np.abs([self.OP_M5['id'],
+                                self.OP_M5['gm'],
+                                self.OP_M5['gds'],
+                                self.OP_M5['vth'],
+                                self.OP_M5['vdsat'],
+                                self.OP_M5['vds'],
+                                self.OP_M5['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M6 = self.op_results['M6']
+        self.OP_M6_norm = (np.array([self.OP_M6['id'],
+                                self.OP_M6['gm'],
+                                self.OP_M6['gds'],
+                                self.OP_M6['vth'],
+                                self.OP_M6['vdsat'],
+                                self.OP_M6['vds'],
+                                self.OP_M6['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M7 = self.op_results['M7']
+        self.OP_M7_norm = (np.array([self.OP_M7['id'],
+                                self.OP_M7['gm'],
+                                self.OP_M7['gds'],
+                                self.OP_M7['vth'],
+                                self.OP_M7['vdsat'],
+                                self.OP_M7['vds'],
+                                self.OP_M7['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M8 = self.op_results['M8']
+        self.OP_M8_norm = (np.array([self.OP_M8['id'],
+                                self.OP_M8['gm'],
+                                self.OP_M8['gds'],
+                                self.OP_M8['vth'],
+                                self.OP_M8['vdsat'],
+                                self.OP_M8['vds'],
+                                self.OP_M8['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M9 = self.op_results['M9']
+        self.OP_M9_norm = (np.array([self.OP_M9['id'],
+                                self.OP_M9['gm'],
+                                self.OP_M9['gds'],
+                                self.OP_M9['vth'],
+                                self.OP_M9['vdsat'],
+                                self.OP_M9['vds'],
+                                self.OP_M9['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M10 = self.op_results['M10']
+        self.OP_M10_norm = (np.array([self.OP_M10['id'],
+                                self.OP_M10['gm'],
+                                self.OP_M10['gds'],
+                                self.OP_M10['vth'],
+                                self.OP_M10['vdsat'],
+                                self.OP_M10['vds'],
+                                self.OP_M10['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M11 = self.op_results['M11']
+        self.OP_M11_norm = (np.array([self.OP_M11['id'],
+                                self.OP_M11['gm'],
+                                self.OP_M11['gds'],
+                                self.OP_M11['vth'],
+                                self.OP_M11['vdsat'],
+                                self.OP_M11['vds'],
+                                self.OP_M11['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M12 = self.op_results['M12']
+        self.OP_M12_norm = (np.array([self.OP_M12['id'],
+                                self.OP_M12['gm'],
+                                self.OP_M12['gds'],
+                                self.OP_M12['vth'],
+                                self.OP_M12['vdsat'],
+                                self.OP_M12['vds'],
+                                self.OP_M12['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M13 = self.op_results['M13']
+        self.OP_M13_norm = (np.array([self.OP_M13['id'],
+                                self.OP_M13['gm'],
+                                self.OP_M13['gds'],
+                                self.OP_M13['vth'],
+                                self.OP_M13['vdsat'],
+                                self.OP_M13['vds'],
+                                self.OP_M13['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M14 = self.op_results['M14']
+        self.OP_M14_norm = (np.array([self.OP_M14['id'],
+                                self.OP_M14['gm'],
+                                self.OP_M14['gds'],
+                                self.OP_M14['vth'],
+                                self.OP_M14['vdsat'],
+                                self.OP_M14['vds'],
+                                self.OP_M14['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M15 = self.op_results['M15']
+        self.OP_M15_norm = (np.array([self.OP_M15['id'],
+                                self.OP_M15['gm'],
+                                self.OP_M15['gds'],
+                                self.OP_M15['vth'],
+                                self.OP_M15['vdsat'],
+                                self.OP_M15['vds'],
+                                self.OP_M15['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M16 = self.op_results['M16']
+        self.OP_M16_norm = (np.array([self.OP_M16['id'],
+                                self.OP_M16['gm'],
+                                self.OP_M16['gds'],
+                                self.OP_M16['vth'],
+                                self.OP_M16['vdsat'],
+                                self.OP_M16['vds'],
+                                self.OP_M16['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M17 = self.op_results['M17']
+        self.OP_M17_norm = (np.array([self.OP_M17['id'],
+                                self.OP_M17['gm'],
+                                self.OP_M17['gds'],
+                                self.OP_M17['vth'],
+                                self.OP_M17['vdsat'],
+                                self.OP_M17['vds'],
+                                self.OP_M17['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M18 = self.op_results['M18']
+        self.OP_M18_norm = (np.array([self.OP_M18['id'],
+                                self.OP_M18['gm'],
+                                self.OP_M18['gds'],
+                                self.OP_M18['vth'],
+                                self.OP_M18['vdsat'],
+                                self.OP_M18['vds'],
+                                self.OP_M18['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M19 = self.op_results['M19']
+        self.OP_M19_norm = (np.array([self.OP_M19['id'],
+                                self.OP_M19['gm'],
+                                self.OP_M19['gds'],
+                                self.OP_M19['vth'],
+                                self.OP_M19['vdsat'],
+                                self.OP_M19['vds'],
+                                self.OP_M19['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M20 = self.op_results['M20']
+        self.OP_M20_norm = (np.array([self.OP_M20['id'],
+                                self.OP_M20['gm'],
+                                self.OP_M20['gds'],
+                                self.OP_M20['vth'],
+                                self.OP_M20['vdsat'],
+                                self.OP_M20['vds'],
+                                self.OP_M20['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M21 = self.op_results['M21']
+        self.OP_M21_norm = (np.array([self.OP_M21['id'],
+                                self.OP_M21['gm'],
+                                self.OP_M21['gds'],
+                                self.OP_M21['vth'],
+                                self.OP_M21['vdsat'],
+                                self.OP_M21['vds'],
+                                self.OP_M21['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M22 = self.op_results['M22']
+        self.OP_M22_norm = (np.array([self.OP_M22['id'],
+                                self.OP_M22['gm'],
+                                self.OP_M22['gds'],
+                                self.OP_M22['vth'],
+                                self.OP_M22['vdsat'],
+                                self.OP_M22['vds'],
+                                self.OP_M22['vgs']
+                                ]) - self.op_mean)/self.op_std
+        self.OP_M23 = self.op_results['M23']
+        self.OP_M23_norm = (np.array([self.OP_M23['id'],
+                                self.OP_M23['gm'],
+                                self.OP_M23['gds'],
+                                self.OP_M23['vth'],
+                                self.OP_M23['vdsat'],
+                                self.OP_M23['vds'],
+                                self.OP_M23['vgs']
+                                ]) - self.op_mean)/self.op_std
+        # it is not straightforward to extract resistance info from sky130 resistor, using the following approximation instead
+        # normalize all passive components
+        self.OP_C0_norm = ActionNormalizer(action_space_low=self.C0_low, action_space_high=self.C0_high).reverse_action(self.op_results['C0']['c']) # convert to (-1, 1)
+        self.OP_C1_norm = ActionNormalizer(action_space_low=self.C1_low, action_space_high=self.C1_high).reverse_action(self.op_results['C1']['c']) # convert to (-1, 1)
+        
+        # state shall be in the order of node (node0, node1, ...)
+        observation = np.array([
+                               [0,0,0,0,      0,      self.OP_M0_norm[0],self.OP_M0_norm[1],self.OP_M0_norm[2],self.OP_M0_norm[3],self.OP_M0_norm[4],self.OP_M0_norm[5],self.OP_M0_norm[6]],
+                               [0,0,0,0,      0,     self.OP_M1_norm[0],self.OP_M1_norm[1],self.OP_M1_norm[2],self.OP_M1_norm[3],self.OP_M1_norm[4],self.OP_M1_norm[5],self.OP_M1_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M2_norm[0],self.OP_M2_norm[1],self.OP_M2_norm[2],self.OP_M2_norm[3],self.OP_M2_norm[4],self.OP_M2_norm[5],self.OP_M2_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M3_norm[0],self.OP_M3_norm[1],self.OP_M3_norm[2],self.OP_M3_norm[3],self.OP_M3_norm[4],self.OP_M3_norm[5],self.OP_M3_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M4_norm[0],self.OP_M4_norm[1],self.OP_M4_norm[2],self.OP_M4_norm[3],self.OP_M4_norm[4],self.OP_M4_norm[5],self.OP_M4_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M5_norm[0],self.OP_M5_norm[1],self.OP_M5_norm[2],self.OP_M5_norm[3],self.OP_M5_norm[4],self.OP_M5_norm[5],self.OP_M5_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M6_norm[0],self.OP_M6_norm[1],self.OP_M6_norm[2],self.OP_M6_norm[3],self.OP_M6_norm[4],self.OP_M6_norm[5],self.OP_M6_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M7_norm[0],self.OP_M7_norm[1],self.OP_M7_norm[2],self.OP_M7_norm[3],self.OP_M7_norm[4],self.OP_M7_norm[5],self.OP_M7_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M8_norm[0],self.OP_M8_norm[1],self.OP_M8_norm[2],self.OP_M8_norm[3],self.OP_M8_norm[4],self.OP_M8_norm[5],self.OP_M8_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M9_norm[0],self.OP_M9_norm[1],self.OP_M9_norm[2],self.OP_M9_norm[3],self.OP_M9_norm[4],self.OP_M9_norm[5],self.OP_M9_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M10_norm[0],self.OP_M10_norm[1],self.OP_M10_norm[2],self.OP_M10_norm[3],self.OP_M10_norm[4],self.OP_M10_norm[5],self.OP_M10_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M11_norm[0],self.OP_M11_norm[1],self.OP_M11_norm[2],self.OP_M11_norm[3],self.OP_M11_norm[4],self.OP_M11_norm[5],self.OP_M11_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M12_norm[0],self.OP_M12_norm[1],self.OP_M12_norm[2],self.OP_M12_norm[3],self.OP_M12_norm[4],self.OP_M12_norm[5],self.OP_M12_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M13_norm[0],self.OP_M13_norm[1],self.OP_M13_norm[2],self.OP_M13_norm[3],self.OP_M13_norm[4],self.OP_M13_norm[5],self.OP_M13_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M14_norm[0],self.OP_M14_norm[1],self.OP_M14_norm[2],self.OP_M14_norm[3],self.OP_M14_norm[4],self.OP_M14_norm[5],self.OP_M14_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M15_norm[0],self.OP_M15_norm[1],self.OP_M15_norm[2],self.OP_M15_norm[3],self.OP_M15_norm[4],self.OP_M15_norm[5],self.OP_M15_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M16_norm[0],self.OP_M16_norm[1],self.OP_M16_norm[2],self.OP_M16_norm[3],self.OP_M16_norm[4],self.OP_M16_norm[5],self.OP_M16_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M17_norm[0],self.OP_M17_norm[1],self.OP_M17_norm[2],self.OP_M17_norm[3],self.OP_M17_norm[4],self.OP_M17_norm[5],self.OP_M17_norm[6]],     
+                               [0,0,0,0,      0,      self.OP_M18_norm[0],self.OP_M18_norm[1],self.OP_M18_norm[2],self.OP_M18_norm[3],self.OP_M18_norm[4],self.OP_M18_norm[5],self.OP_M18_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M19_norm[0],self.OP_M19_norm[1],self.OP_M19_norm[2],self.OP_M19_norm[3],self.OP_M19_norm[4],self.OP_M19_norm[5],self.OP_M19_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M20_norm[0],self.OP_M20_norm[1],self.OP_M20_norm[2],self.OP_M20_norm[3],self.OP_M20_norm[4],self.OP_M20_norm[5],self.OP_M20_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M21_norm[0],self.OP_M21_norm[1],self.OP_M21_norm[2],self.OP_M21_norm[3],self.OP_M21_norm[4],self.OP_M21_norm[5],self.OP_M21_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M22_norm[0],self.OP_M22_norm[1],self.OP_M22_norm[2],self.OP_M22_norm[3],self.OP_M22_norm[4],self.OP_M22_norm[5],self.OP_M22_norm[6]],
+                               [0,0,0,0,      0,      self.OP_M23_norm[0],self.OP_M23_norm[1],self.OP_M23_norm[2],self.OP_M23_norm[3],self.OP_M23_norm[4],self.OP_M23_norm[5],self.OP_M23_norm[6]],
+                               
+                               [self.Vdd,0,0,0,0,      0,0,0,0,0,0,0],
+                               [0,self.GND,0,0,0,      0,0,0,0,0,0,0],
+                               [0,0,self.Ib,0,0,       0,0,0,0,0,0,0],
+                               [0,0,0,self.OP_C0_norm,0,    0,0,0,0,0,0,0],        
+                               [0,0,0,0,self.OP_C1_norm,       0,0,0,0,0,0,0],                              
+                               ])  # Each row is a device feature vector; `*_norm` values are normalized.
+        # clip the obs for better regularization
+        observation = np.clip(observation, -5, 5)
+        
+        return observation 
+
+    def _get_info(self):
+        """Evaluate circuit performance and return a metrics dictionary.
+
+        This function intentionally returns raw metrics only (no scalar shaping).
+        """
+        # --- DC ---
+        self.dc_results = self.sim_results.dc(file_name='AMP_PFC_ACDC_DC')
+        self.TC = float(self.dc_results[1][1])
+        self.Power = float(self.dc_results[2][1])
+        self.vos_1 = float(self.dc_results[3][1])
+        self.vos = abs(self.vos_1)
+
+        # --- AC ---
+        self.ac_results = self.sim_results.ac(file_name='AMP_PFC_ACDC_AC')
+        self.cmrrdc = float(self.ac_results[1][1])
+        self.PSRP = float(self.ac_results[2][1])
+        self.PSRN = float(self.ac_results[3][1])
+        self.PSRR = max(self.PSRP, self.PSRN) if np.isfinite(self.PSRP) and np.isfinite(self.PSRN) else float('nan')
+        self.dcgain = float(self.ac_results[4][1])
+
+        # GBW / phase margin may be missing for unstable designs.
+        self.GBW = float('nan')
+        self.phase_margin = float('nan')
+        try:
+            self.GBW_PM_results = self.sim_results.GBW_PM(file_name='AMP_PFC_ACDC_GBW_PM')
+            self.GBW = float(self.GBW_PM_results[1][1])
+            self.phase_margin = float(self.GBW_PM_results[2][1])
+        except Exception:
+            pass
+
+        # --- Transient ---
+        self.tran_results = self.sim_results.tran(file_name='AMP_PFC_Tran')
+        self.sr_rise = float(self.tran_results[1][1])
+        self.sr_fall = float(self.tran_results[2][1])
+        self.sr = (self.sr_rise + self.sr_fall) / 2.0
+
+        # --- Primary FoMs ---
+        self.FOMS = float('nan')
+        if np.isfinite(self.GBW) and np.isfinite(self.Power) and self.Power > 0:
+            self.FOMS = (self.GBW * 1e-6 * self.CL) / self.Power
+
+        self.FOML = float('nan')
+        if np.isfinite(self.sr) and np.isfinite(self.Power) and self.Power > 0:
+            self.FOML = (self.sr * self.CL) / self.Power
+
+        """ setting_time """
+        self.meas = {}
+        self.d0 = 0.01
+        self.time_data, self.vin_data, self.vout_data = self.sim_results.extract_tran_data(file_name='AMP_PFC_tran.dat')
+        if self.time_data is None:
+            return None
+        self.d0_settle, self.d1_settle, self.d2_settle, self.stable, self.SR_p, self.settling_time_p, self.SR_n, self.settling_time_n = self.sim_results.analyze_amplifier_performance(self.vin_data, self.vout_data, self.time_data, self.d0)
+        self.d0_settle = abs(self.d0_settle)
+        self.d1_settle = abs(self.d1_settle)
+        self.d2_settle = abs(self.d2_settle)
+        self.SR_n = abs(self.SR_n)
+        self.SR_p = abs(self.SR_p)
+        self.settlingTime_p = abs(self.settling_time_p)
+        self.settlingTime_n = abs(self.settling_time_n)
+    
+        if math.isnan(self.d0_settle):
+            self.d0_settle = 10
+    
+        if math.isnan(self.d1_settle) or math.isnan(self.d2_settle):
+            if math.isnan(self.d1_settle):
+                self.d0_settle += 10
+            if math.isnan(self.d2_settle):
+                self.d0_settle += 10
+            self.d_settle = self.d0_settle
+        else:
+            self.d_settle = max(self.d0_settle, self.d1_settle, self.d2_settle)
+
+        if math.isnan(self.SR_p) or math.isnan(self.SR_n):
+            self.SR = -self.d_settle
+        else:
+            self.SR = min(self.SR_p, self.SR_n)
+
+        if math.isnan(self.settlingTime_p) or math.isnan(self.settlingTime_n):
+            self.settlingTime = self.d_settle
+        else:
+            self.settlingTime = max(self.settlingTime_p, self.settlingTime_n)
+        
+        self.meas['d_settle'] = self.d_settle
+        self.meas['SR'] = self.SR
+        self.meas['settlingTime'] = self.settlingTime
+
+        """ Active Area """
+        self.CO = self.M_C0 * 1.823
+        self.C1 = self.M_C1 * 1.823
+        self.Active_Area_1 = (self.W_M0 * self.L_M0 * self.M_M0 * 8 + self.W_M8 * self.L_M8 * self.M_M8 * 2 + self.W_M10 * self.L_M10 * self.M_M10 * 1 +\
+                           self.W_M11 * self.L_M11 * self.M_M11 * 1 + self.W_M17 * self.L_M17 * self.M_M17 * 9 + \
+                           self.W_M21 * self.L_M21 * self.M_M21 * 2 + self.W_M23 * self.L_M23 * self.M_M23 * 1) * 1e-6 + \
+                           self.CO * 1089 + self.C1 * 1089
+        self.Active_Area = self.Active_Area_1 ** 0.5
+
+        # Phase margin constraint violations (used by the optimizer as a hard constraint).
+        pm_lower_violation = 0.0
+        pm_upper_violation = 0.0
+        if self.phase_margin is None or not np.isfinite(self.phase_margin):
+            pm_lower_violation = 1.0
+        else:
+            if self.phase_margin < self.pm_lower:
+                pm_lower_violation = (self.pm_lower - self.phase_margin) / self.pm_lower
+            if self.phase_margin > self.pm_upper:
+                pm_upper_violation = (self.phase_margin - self.pm_upper) / self.pm_upper
+
+        return {
+            'phase_margin (deg)': self.phase_margin,
+            'dcgain': self.dcgain,
+            'PSRP': self.PSRP,
+            'PSRN': self.PSRN,
+            'PSRR': self.PSRR,
+            'cmrrdc': self.cmrrdc,
+            'vos': self.vos,
+            'TC': self.TC,
+            'setting_time': self.settlingTime,
+            'FOML': self.FOML,
+            'FOMS': self.FOMS,
+            'Active Area': self.Active_Area,
+            'Power': self.Power,
+            'GBW': self.GBW,
+            'sr': self.sr,
+            'pm_lower_violation': float(pm_lower_violation),
+            'pm_upper_violation': float(pm_upper_violation),
+            'constraint_violation': float(pm_lower_violation + pm_upper_violation),
+        }
+
+
+    def _init_random_sim(self, max_sims=100):
+        '''
+        
+        This is NOT the same as the random step in the agent, here is basically 
+        doing some completely random design variables selection for generating
+        some device parameters for calculating the mean and variance for each
+        .OP device parameters (getting a statistical idea of, how each ckt parameter's range is like'), 
+        so that you can do the normalization for the state representations later.
+    
+        '''
+        random_op_count = 0
+        OP_M_lists = []
+        OP_R_lists = []
+        OP_C_lists = []
+        OP_V_lists = []
+        OP_I_lists = []
+        
+        while random_op_count <= max_sims :
+            print(f'* simulation #{random_op_count} *')
+            action = np.random.uniform(self.action_space_low, self.action_space_high, self.action_dim) 
+            print(f'action: {action}')
+            self._do_simulation(action)
+    
+            sim_results = OutputParser2(self.CktGraph)
+            op_results = sim_results.dcop(file_name='AMP_PFC_op')
+            
+            OP_M_list = []
+            OP_R_list = []
+            OP_C_list = []
+            OP_V_list = []
+            OP_I_list = []
+
+            for key in list(op_results):
+                if key[0] == 'M' or key[0] == 'm':
+                    OP_M = np.array([op_results[key][f'{item}'] for item in list(op_results[key])])    
+                    OP_M_list.append(OP_M)
+                elif key[0] == 'R' or key[0] == 'r':
+                    OP_R = np.array([op_results[key][f'{item}'] for item in list(op_results[key])])    
+                    OP_R_list.append(OP_R)
+                elif key[0] == 'C' or key[0] == 'c':
+                    OP_C = np.array([op_results[key][f'{item}'] for item in list(op_results[key])])    
+                    OP_C_list.append(OP_C)   
+                elif key[0] == 'V' or key[0] == 'v':
+                    OP_V = np.array([op_results[key][f'{item}'] for item in list(op_results[key])])    
+                    OP_V_list.append(OP_V)
+                elif key[0] == 'I' or key[0] == 'i':
+                    OP_I = np.array([op_results[key][f'{item}'] for item in list(op_results[key])])    
+                    OP_I_list.append(OP_I)   
+                else:
+                    None
+                    
+            OP_M_list = np.array(OP_M_list)
+            OP_R_list = np.array(OP_R_list)
+            OP_C_list = np.array(OP_C_list)
+            OP_V_list = np.array(OP_V_list)
+            OP_I_list = np.array(OP_I_list)
+                        
+            OP_M_lists.append(OP_M_list)
+            OP_R_lists.append(OP_R_list)
+            OP_C_lists.append(OP_C_list)
+            OP_V_lists.append(OP_V_list)
+            OP_I_lists.append(OP_I_list)
+            
+            random_op_count = random_op_count + 1
+
+        OP_M_lists = np.array(OP_M_lists)
+        OP_R_lists = np.array(OP_R_lists)
+        OP_C_lists = np.array(OP_C_lists)
+        OP_V_lists = np.array(OP_V_lists)
+        OP_I_lists = np.array(OP_I_lists)
+        
+        if OP_M_lists.size != 0:
+            OP_M_mean = np.mean(OP_M_lists.reshape(-1, OP_M_lists.shape[-1]), axis=0)
+            OP_M_std = np.std(OP_M_lists.reshape(-1, OP_M_lists.shape[-1]),axis=0)
+            OP_M_mean_dict = {}
+            OP_M_std_dict = {}
+            for idx, key in enumerate(self.params_mos):
+                OP_M_mean_dict[key] = OP_M_mean[idx]
+                OP_M_std_dict[key] = OP_M_std[idx]
+        
+        if OP_R_lists.size != 0:
+            OP_R_mean = np.mean(OP_R_lists.reshape(-1, OP_R_lists.shape[-1]), axis=0)
+            OP_R_std = np.std(OP_R_lists.reshape(-1, OP_R_lists.shape[-1]),axis=0)
+            OP_R_mean_dict = {}
+            OP_R_std_dict = {}
+            for idx, key in enumerate(self. params_r):
+                OP_R_mean_dict[key] = OP_R_mean[idx]
+                OP_R_std_dict[key] = OP_R_std[idx]
+                
+        if OP_C_lists.size != 0:
+            OP_C_mean = np.mean(OP_C_lists.reshape(-1, OP_C_lists.shape[-1]), axis=0)
+            OP_C_std = np.std(OP_C_lists.reshape(-1, OP_C_lists.shape[-1]),axis=0)
+            OP_C_mean_dict = {}
+            OP_C_std_dict = {}
+            for idx, key in enumerate(self.params_c):
+                OP_C_mean_dict[key] = OP_C_mean[idx]
+                OP_C_std_dict[key] = OP_C_std[idx]     
+                
+        if OP_V_lists.size != 0:
+            OP_V_mean = np.mean(OP_V_lists.reshape(-1, OP_V_lists.shape[-1]), axis=0)
+            OP_V_std = np.std(OP_V_lists.reshape(-1, OP_V_lists.shape[-1]),axis=0)
+            OP_V_mean_dict = {}
+            OP_V_std_dict = {}
+            for idx, key in enumerate(self.params_v):
+                OP_V_mean_dict[key] = OP_V_mean[idx]
+                OP_V_std_dict[key] = OP_V_std[idx]
+        
+        if OP_I_lists.size != 0:
+            OP_I_mean = np.mean(OP_I_lists.reshape(-1, OP_I_lists.shape[-1]), axis=0)
+            OP_I_std = np.std(OP_I_lists.reshape(-1, OP_I_lists.shape[-1]),axis=0)
+            OP_I_mean_dict = {}
+            OP_I_std_dict = {}
+            for idx, key in enumerate(self.params_i):
+                OP_I_mean_dict[key] = OP_I_mean[idx]
+                OP_I_std_dict[key] = OP_I_std[idx]
+
+        self.OP_M_mean_std = {
+            'OP_M_mean': OP_M_mean_dict,         
+            'OP_M_std': OP_M_std_dict
+            }
+
+        with open(os.path.join(SPICE_NETLIST_DIR, 'AMP_PFC_op_mean_std.json'),'w') as file:
+            json.dump(self.OP_M_mean_std, file)
