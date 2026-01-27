@@ -1,6 +1,6 @@
 # CoPro (Constrained Projection Policy Optimization)
 
-This repository contains reference implementations for **CoPro**, a constrained policy optimization method described in the accompanying paper (see `doc/`).
+This repository contains reference implementations for **CoPro**, a constrained policy optimization method described in the accompanying paper.
 
 ## Repository layout
 
